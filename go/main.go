@@ -247,11 +247,11 @@ func handleManagement(raw []byte) ([]byte, error) {
 	case http.MethodGet:
 		return okEnvelope(pluginapi.ManagementResponse{StatusCode: http.StatusOK, Headers: jsonHeaders(), Body: mustJSON(loaded())})
 	case http.MethodPut:
-		var cfg pluginConfig
-		if err := json.Unmarshal(req.Body, &cfg); err != nil {
+		var cfg *pluginConfig
+		if err := json.Unmarshal(req.Body, &cfg); err != nil || cfg == nil {
 			return okEnvelope(pluginapi.ManagementResponse{StatusCode: http.StatusBadRequest, Headers: jsonHeaders(), Body: []byte(`{"error":"invalid_json"}`)})
 		}
-		if err := setConfig(cfg); err != nil {
+		if err := setConfig(*cfg); err != nil {
 			return okEnvelope(pluginapi.ManagementResponse{StatusCode: http.StatusBadRequest, Headers: jsonHeaders(), Body: mustJSON(map[string]string{"error": err.Error()})})
 		}
 		return okEnvelope(pluginapi.ManagementResponse{StatusCode: http.StatusOK, Headers: jsonHeaders(), Body: mustJSON(loaded())})

@@ -27,24 +27,47 @@ jobs:
         working-directory: go
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
+        if: matrix.goos == 'darwin'
         with:
           go-version-file: go/go.mod
-      - name: Build plugin archive
+      - name: Build and verify the Linux library against glibc 2.31
+        if: matrix.goos == 'linux'
+        working-directory: .
+        run: |
+          docker build -t cpa-plugin-bullseye - <<'DOCKERFILE'
+          FROM debian:bullseye-slim
+          RUN sed -i 's|deb http://deb.debian.org/debian-security|deb http://archive.debian.org/debian-security|' /etc/apt/sources.list \
+              && apt-get update && apt-get install -y --no-install-recommends \
+              binutils ca-certificates curl gcc git libc6-dev python3
+          RUN curl -fsSL --retry 3 https://go.dev/dl/go1.26.10.linux-amd64.tar.gz -o /tmp/go.tar.gz \
+              && echo 'ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5  /tmp/go.tar.gz' | sha256sum -c - \
+              && tar -C /usr/local -xzf /tmp/go.tar.gz
+          ENV PATH=/usr/local/go/bin:$PATH
+          DOCKERFILE
+          mkdir -p dist/stage
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/src:ro" -v "$PWD/dist:/src/dist" -w /src \
+            cpa-plugin-bullseye bash scripts/build-linux.sh "$GITHUB_SHA"
+          cp "dist/linux-amd64/$GITHUB_SHA/provider-rate-limiter.so" dist/stage/
+      - name: Build the macOS library
+        if: matrix.goos == 'darwin'
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: '1'
         run: |
-          version="${GITHUB_REF_NAME#v}"
           mkdir -p ../dist/stage
           go build -buildmode=c-shared -trimpath -ldflags='-s -w' \
             -o "../dist/stage/provider-rate-limiter.${{ matrix.extension }}" .
+      - name: Package plugin
+        run: |
+          version="${GITHUB_REF_NAME#v}"
           cd ../dist/stage
           zip -q "../provider-rate-limiter_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.zip" \
             "provider-rate-limiter.${{ matrix.extension }}"
-          cd ..
-          rm -rf stage
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.goos }}-${{ matrix.goarch }}

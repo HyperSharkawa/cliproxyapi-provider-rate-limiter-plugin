@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-CLIProxyAPI dynamic plugin implementing the official `scheduler` capability. It limits each candidate independently before CPA selects an auth record; no `X-Provider` header, extra port, or path is required.
+For CLIProxyAPI v8 hosts with credential-scoped interception (target v8.1.38). CPA selects credentials using its native weights, session affinity and priorities. The plugin checks the selected credential in `request.intercept_after` before execution. No CPA changes or extra headers are required.
 
 ## Configuration
 
@@ -22,37 +22,46 @@ plugins:
         codex-account-02: 90
 ```
 
-Limit precedence is `auths.<auth_id>` > `providers.<provider>` > `default_rpm`. Each candidate has its own sliding one-minute window. A value of `0` disables the limit at that level. When every candidate is over limit, the plugin returns a scheduler error instead of allowing CPA to fall through to an over-limit candidate.
+Limit precedence is `auths.<auth_id>` > `providers.<provider>` > `default_rpm`. Each AuthID has its own sliding 60-second window shared across callers and models. A provider limit applies separately to each credential. Explicit `0` disables limiting. Negative limits are rejected. Configuration changes preserve recent admissions. Restarting the process or reloading the library resets them.
 
-`auths` is the right setting when several Codex accounts share the `codex` provider and must have different limits. The plugin counts an admission when it returns an `AuthID`; this is request RPM, including failed upstream attempts.
+Each admission counts once, even if execution fails. Skipped credentials and retries internal to an admission incur no additional charge. The same rule applies to `count_tokens` and independent WebSocket turns that pass through credential admission.
 
-The `providers` value is applied independently to each candidate belonging to that provider; it is not an aggregate cap across all accounts. Invalid negative limits are rejected during plugin configuration. When all candidates are exhausted, CPA receives HTTP 429 with a retryable plugin error.
+When a credential is full, CPA can try another one within its authorization, pinning and retry rules. If RPM alone exhausts the pool, CPA returns HTTP 429 with `provider_rate_limit_exceeded` and `Retry-After` for the rejection surfaced by the host. A connection-bound WebSocket turn can receive an error frame and require a reconnect.
+
+The plugin queries the host by auth index only when it needs to resolve a provider override. If that lookup cannot be verified, the credential is rejected with 503. Routes without auth selection are unmetered. CPA controls what happens when it skips the plugin, including after a circuit breaker trips. Windows are process-local.
 
 ## Management menu
 
 The plugin registers a CPA management menu named **Provider Rate Limiter**. Open the sidebar menu, enter the CPA management key, and load the real accounts from `/v0/management/auth-files`. The page shows one editable RPM field per AuthID and a separate Provider-default table, so account IDs do not need to be copied into JSON by hand. Saving uses CPA's `/v0/management/plugins/provider-rate-limiter/config` endpoint and the plugin's runtime settings endpoint, so the values take effect immediately and survive a CPA restart.
 
-## Build
+## Build and test
+
+Run from `go/` with a native C compiler. Use `.dll` for a Windows test build.
 
 ```bash
-cd go
-go test ./...
-go build -buildmode=c-shared -o /tmp/provider-rate-limiter.so .
+go test -race ./...
+go vet ./...
+go build -buildmode=c-shared -o ../build/provider-rate-limiter.so .
 ```
 
-Copy the `.so` into the CPA plugin directory for the target architecture, then restart or reload plugins according to the CPA deployment. This plugin is currently single-process and stores windows in memory; use a host-level single CPA instance or add shared storage before running multiple CPA replicas.
+For Debian 11, build in a glibc 2.31 environment. Setting GOOS and GOARCH alone cannot enforce this. Use a clean Linux amd64 checkout with Go 1.26.10, GCC, libc6-dev, binutils, Git and Python 3.9+. Run the following from the repository root to verify the revision, tests, dependencies, exports, dynamic loading and GLIBC versions.
 
-## Local CPA source development
-
-For unreleased CPA SDK changes, add a temporary local `replace` in `go/go.mod`, then remove it before publishing:
-
-```text
-replace github.com/router-for-me/CLIProxyAPI/v7 => ../cliproxyapi-fork
+```bash
+rev=$(git rev-parse HEAD)
+bash scripts/build-linux.sh "$rev"
+lib="$PWD/dist/linux-amd64/$rev/provider-rate-limiter.so"
+bash scripts/smoke.sh /path/to/cpa "$lib"
 ```
 
-## GitHub Actions
+The build preserves the library, build information and SHA256 manifest per commit. Move existing output aside before rebuilding the same commit. The smoke test uses `unshare -Urn`, `ip`, loopback only and temporary mock credentials. Add `--baseline /path/to/v0.4.2.so` for comparison or `--fork` to exercise the custom host's key scope, RPM and TPM rules.
 
-The repository CI runs race tests, static checks, and dynamic-library builds on Linux and macOS.
+Inside a container with only `lo`, run `python3 -I -B -u scripts/smoke.py /path/to/cpa "$lib"` with the same options. Add `--fork --usd` to verify USD charges and reservation release. Provide this mock price feed at `/var/lib/cpa-pricing/prices.json` only inside a disposable test container. Leave existing price files untouched.
+
+```json
+{"OpenRouter":{"updated":2000000000,"models":{"rpm-sample":{"input":1,"output":2}}}}
+```
+
+See `tests/host` for tests that load the same library in the official and custom hosts with an in-memory upstream. Keep a working backup outside the plugin discovery directory and load only one version at a time.
 
 ## Custom CPA plugin-store source
 

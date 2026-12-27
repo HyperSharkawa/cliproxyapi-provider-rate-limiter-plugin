@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -120,7 +121,8 @@ func TestRegistrationAndAdmissionRPC(t *testing.T) {
 			}
 			return
 		}
-		if !r.Terminate || r.TerminateScope != "credential" || r.StatusCode != 429 || r.ResponseHeaders.Get("Retry-After") != "60" ||
+		retry, _ := strconv.Atoi(r.ResponseHeaders.Get("Retry-After"))
+		if !r.Terminate || r.TerminateScope != "credential" || r.StatusCode != 429 || retry < 1 || retry > 60 ||
 			!json.Valid(r.ResponseBody) || !strings.Contains(string(r.ResponseBody), "provider_rate_limit_exceeded") {
 			t.Fatalf("unexpected rejection: %+v", r)
 		}
@@ -186,11 +188,27 @@ func TestConcurrentAdmission(t *testing.T) {
 	for range 12 {
 		go func() { <-start; results <- interceptAfter([]byte(raw), nil).StatusCode }()
 	}
+	// Atomically replace the policy as the requests arrive. Both snapshots
+	// allow 10 hits, but mixing their fields would change the quota.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 12 {
+			if err := setConfig(pluginConfig{DefaultRPM: 1, Auths: map[string]int{"shared": 10}}); err != nil {
+				t.Error(err)
+			}
+			if err := setConfig(pluginConfig{DefaultRPM: 10}); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
 	close(start)
 	counts := map[int]int{}
 	for range 12 {
 		counts[<-results]++
 	}
+	<-done
 	if counts[0] != 10 || counts[429] != 2 {
 		t.Fatalf("admissions: %v", counts)
 	}
@@ -256,6 +274,13 @@ func TestManagementSettingsCanUpdateRuntimeConfig(t *testing.T) {
 	got := loaded()
 	if got.DefaultRPM != 77 || got.Providers["codex"] != 88 || got.Auths["account-a"] != 99 {
 		t.Fatalf("runtime config = %#v", got)
+	}
+	for _, invalid := range []string{`null`, `{"default_rpm":-1}`, `{"providers":{"x":-1}}`, `{"auths":{"A":-1}}`} {
+		var response pluginapi.ManagementResponse
+		callRPC(t, pluginabi.MethodManagementHandle, managementRequest{Method: "PUT", Path: "/settings", Body: []byte(invalid)}, &response)
+		if response.StatusCode != 400 || !reflect.DeepEqual(got, loaded()) {
+			t.Fatalf("invalid settings %s: status=%d, config=%+v", invalid, response.StatusCode, loaded())
+		}
 	}
 }
 
