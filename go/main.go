@@ -4,7 +4,16 @@ package main
 #include <stdint.h>
 #include <stdlib.h>
 typedef struct { void* ptr; size_t len; } cliproxy_buffer;
-typedef struct { uint32_t abi_version; void* host_ctx; void* call; void* free_buffer; } cliproxy_host_api;
+typedef int (*cliproxy_host_call_fn)(void*, const char*, const uint8_t*, size_t, cliproxy_buffer*);
+typedef void (*cliproxy_host_free_fn)(void*, size_t);
+typedef struct { uint32_t abi_version; void* host_ctx; cliproxy_host_call_fn call; cliproxy_host_free_fn free_buffer; } cliproxy_host_api;
+static inline int call_host(const cliproxy_host_api* host, const char* method, const uint8_t* data, size_t len, cliproxy_buffer* response) {
+	if (!host || !host->call || !host->free_buffer) return 1;
+	return host->call(host->host_ctx, method, data, len, response);
+}
+static inline void free_host_buffer(const cliproxy_host_api* host, cliproxy_buffer response) {
+	host->free_buffer(response.ptr, response.len);
+}
 typedef int (*cliproxy_plugin_call_fn)(char*, uint8_t*, size_t, cliproxy_buffer*);
 typedef void (*cliproxy_plugin_free_fn)(void*, size_t);
 typedef void (*cliproxy_plugin_shutdown_fn)(void);
@@ -20,13 +29,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"sync/atomic"
-	"time"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
 
@@ -35,34 +42,9 @@ type pluginConfig struct {
 	Providers  map[string]int `yaml:"providers" json:"providers"`
 	Auths      map[string]int `yaml:"auths" json:"auths"`
 }
-type window struct {
-	mu   sync.Mutex
-	hits []time.Time
-}
-
-func (w *window) allow(now time.Time, rpm int) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	cutoff := now.Add(-time.Minute)
-	keep := w.hits[:0]
-	for _, t := range w.hits {
-		if t.After(cutoff) {
-			keep = append(keep, t)
-		}
-	}
-	w.hits = keep
-	if rpm <= 0 {
-		return true
-	}
-	if len(w.hits) >= rpm {
-		return false
-	}
-	w.hits = append(w.hits, now)
-	return true
-}
 
 var currentConfig atomic.Value
-var windows sync.Map
+var hostAPI atomic.Pointer[C.cliproxy_host_api]
 
 type envelope struct {
 	OK     bool            `json:"ok"`
@@ -70,10 +52,8 @@ type envelope struct {
 	Error  *envelopeError  `json:"error,omitempty"`
 }
 type envelopeError struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	Retryable  bool   `json:"retryable,omitempty"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 type lifecycleRequest struct {
 	ConfigYAML []byte `json:"config_yaml"`
@@ -84,8 +64,10 @@ type registration struct {
 	Capabilities  registrationCapability `json:"capabilities"`
 }
 type registrationCapability struct {
-	Scheduler     bool `json:"scheduler"`
-	ManagementAPI bool `json:"management_api"`
+	RequestInterceptor bool `json:"request_interceptor"`
+	OmitBodyBefore     bool `json:"request_interceptor_omit_body_before"`
+	OmitBodyAfter      bool `json:"request_interceptor_omit_body_after"`
+	ManagementAPI      bool `json:"management_api"`
 }
 
 type managementRegistration struct {
@@ -113,10 +95,11 @@ type managementRequest struct {
 func main() {}
 
 //export cliproxy_plugin_init
-func cliproxy_plugin_init(_ *C.cliproxy_host_api, p *C.cliproxy_plugin_api) C.int {
+func cliproxy_plugin_init(host *C.cliproxy_host_api, p *C.cliproxy_plugin_api) C.int {
 	if p == nil {
 		return 1
 	}
+	hostAPI.Store(host)
 	p.abi_version = C.uint32_t(pluginabi.ABIVersion)
 	p.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	p.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
@@ -155,7 +138,34 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() {}
+func cliproxyPluginShutdown() {
+	hostAPI.Store(nil)
+	windows.Clear()
+}
+
+// Only fetch runtime metadata. The host owns the response buffer.
+func runtimeAuth(index string) (pluginapi.HostAuthFileEntry, error) {
+	host := hostAPI.Load()
+	method := C.CString(pluginabi.MethodHostAuthGetRuntime)
+	defer C.free(unsafe.Pointer(method))
+	payload := mustJSON(pluginapi.HostAuthGetRequest{AuthIndex: index})
+	var response C.cliproxy_buffer
+	rc := C.call_host(host, method, (*C.uint8_t)(&payload[0]), C.size_t(len(payload)), &response)
+	if response.ptr != nil {
+		defer C.free_host_buffer(host, response)
+	}
+	var result pluginapi.HostAuthGetRuntimeResponse
+	if rc != 0 || response.ptr == nil || response.len == 0 || response.len > 1<<31-1 {
+		return result.Auth, fmt.Errorf("host.auth.get_runtime failed")
+	}
+	var env envelope
+	if err := json.Unmarshal(C.GoBytes(response.ptr, C.int(response.len)), &env); err != nil || !env.OK {
+		return result.Auth, fmt.Errorf("invalid host.auth.get_runtime response")
+	}
+	err := json.Unmarshal(env.Result, &result)
+	return result.Auth, err
+}
+
 func handleMethod(method string, raw []byte) ([]byte, error) {
 	switch method {
 	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
@@ -163,8 +173,10 @@ func handleMethod(method string, raw []byte) ([]byte, error) {
 			return nil, err
 		}
 		return okEnvelope(registrationData())
-	case pluginabi.MethodSchedulerPick:
-		return pick(raw)
+	case pluginabi.MethodRequestInterceptBefore:
+		return okEnvelope(pluginapi.RequestInterceptResponse{})
+	case pluginabi.MethodRequestInterceptAfter:
+		return okEnvelope(interceptAfter(raw, runtimeAuth))
 	case pluginabi.MethodManagementRegister:
 		return okEnvelope(managementRegistration{
 			Resources: []resourceRoute{{Path: "/menu", Menu: "Provider Rate Limiter", Description: "View and manage Provider/AuthID rate limits."}},
@@ -300,36 +312,22 @@ function collectMap(selector,attribute,previous){const result={...(previous||{})
 async function saveAll(){if(!document.getElementById('key').value.trim()){setStatus('请输入 CPA 管理密钥 / Enter the CPA management key.','error');return;}try{const body={default_rpm:limitValue(document.getElementById('default').value,true),providers:collectMap('.provider-limit','data-provider',state.providers),auths:collectMap('.auth-limit','data-auth-id',state.auths)};await getJSON(persistEndpoint,{method:'PATCH',body:JSON.stringify(body)});const saved=await getJSON(endpoint,{method:'PUT',body:JSON.stringify(body)});state.defaultRPM=Number(saved.default_rpm||0);state.providers={...(saved.providers||{})};state.auths={...(saved.auths||{})};render();setStatus('已保存到运行中的插件和 CPA 配置，重启后仍会保留。/ Saved to the running plugin and CPA config; the settings survive restart.','ok');}catch(error){setStatus('保存失败 / Save failed: '+error.message,'error');}}
 </script></body></html>`
 }
-func limitFor(cfg pluginConfig, c pluginapi.SchedulerAuthCandidate) int {
-	if n, ok := cfg.Auths[c.ID]; ok {
-		return n
-	}
-	if n, ok := cfg.Providers[strings.ToLower(c.Provider)]; ok {
-		return n
-	}
-	return cfg.DefaultRPM
-}
-func pick(raw []byte) ([]byte, error) {
-	var req pluginapi.SchedulerPickRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		return nil, err
-	}
-	cfg := loaded()
-	now := time.Now()
-	for _, c := range req.Candidates {
-		if strings.TrimSpace(c.ID) == "" {
-			continue
-		}
-		key := c.ID
-		v, _ := windows.LoadOrStore(key, &window{})
-		if v.(*window).allow(now, limitFor(cfg, c)) {
-			return okEnvelope(pluginapi.SchedulerPickResponse{AuthID: c.ID, Handled: true})
-		}
-	}
-	return errorEnvelopeWithStatus("provider_rate_limit_exceeded", fmt.Sprintf("all candidates for provider %q are over the configured rate limit", req.Provider), http.StatusTooManyRequests), nil
-}
 func registrationData() registration {
-	return registration{SchemaVersion: pluginabi.SchemaVersion, Metadata: pluginapi.Metadata{Name: "provider-rate-limiter", Version: "0.4.2", Author: "lsmallice", GitHubRepository: "https://github.com/lsmallice/cliproxyapi-provider-rate-limiter-plugin", ConfigFields: []pluginapi.ConfigField{{Name: "default_rpm", Type: pluginapi.ConfigFieldTypeInteger, Description: "Default RPM applied independently to every candidate."}, {Name: "providers", Type: pluginapi.ConfigFieldTypeObject, Description: "Provider name to RPM override map."}, {Name: "auths", Type: pluginapi.ConfigFieldTypeObject, Description: "AuthID to RPM override map; overrides provider and default."}}}, Capabilities: registrationCapability{Scheduler: true, ManagementAPI: true}}
+	return registration{
+		SchemaVersion: pluginabi.SchemaVersion,
+		Metadata: pluginapi.Metadata{
+			Name: "provider-rate-limiter", Version: "0.5.0", Author: "lsmallice",
+			GitHubRepository: "https://github.com/lsmallice/cliproxyapi-provider-rate-limiter-plugin",
+			ConfigFields: []pluginapi.ConfigField{
+				{Name: "default_rpm", Type: pluginapi.ConfigFieldTypeInteger, Description: "Default RPM per credential."},
+				{Name: "providers", Type: pluginapi.ConfigFieldTypeObject, Description: "Provider name to per-credential RPM override."},
+				{Name: "auths", Type: pluginapi.ConfigFieldTypeObject, Description: "AuthID to RPM override. Takes precedence over provider and default."},
+			},
+		},
+		Capabilities: registrationCapability{
+			RequestInterceptor: true, OmitBodyBefore: true, OmitBodyAfter: true, ManagementAPI: true,
+		},
+	}
 }
 func okEnvelope(v any) ([]byte, error) {
 	b, e := json.Marshal(v)
@@ -339,12 +337,7 @@ func okEnvelope(v any) ([]byte, error) {
 	return json.Marshal(envelope{OK: true, Result: b})
 }
 func errorEnvelope(code, msg string) []byte {
-	return errorEnvelopeWithStatus(code, msg, 0)
-}
-
-func errorEnvelopeWithStatus(code, msg string, status int) []byte {
-	b, _ := json.Marshal(envelope{OK: false, Error: &envelopeError{Code: code, Message: msg, HTTPStatus: status, Retryable: status == http.StatusTooManyRequests}})
-	return b
+	return mustJSON(envelope{Error: &envelopeError{Code: code, Message: msg}})
 }
 func writeResponse(r *C.cliproxy_buffer, b []byte) {
 	if r == nil || len(b) == 0 {
